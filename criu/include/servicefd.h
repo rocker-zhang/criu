@@ -15,6 +15,7 @@ enum sfd_type {
 	LOG_FD_OFF,
 	IMG_FD_OFF,
 	IMG_STREAMER_FD_OFF,
+	EXTMEM_PROVIDER_FD_OFF,
 	PROC_FD_OFF, /* fd with /proc for all proc_ calls */
 	PROC_PID_FD_OFF,
 	PROC_SELF_FD_OFF,
@@ -47,5 +48,6 @@ extern int install_service_fd(enum sfd_type type, int fd);
 extern int close_service_fd(enum sfd_type type);
 extern void __close_service_fd(enum sfd_type type);
 extern int clone_service_fd(struct pstree_item *me);
+extern void restore_fdsize(struct pstree_item *me);
 
 #endif /* __CR_SERVICE_FD_H__ */

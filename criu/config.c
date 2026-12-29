@@ -47,11 +47,21 @@ static int count_elements(char **to_count)
 	return count;
 }
 
+/* Only white-space or a comment may follow the closing quote. */
+static bool only_space_or_comment(const char *s)
+{
+	for (; *s && *s != '#'; s++)
+		if (!isspace((unsigned char)*s))
+			return false;
+	return true;
+}
+
 /* Parse one statement in configuration file */
 int parse_statement(int i, char *line, char **configuration)
 {
 	cleanup_free char *input = NULL;
 	int offset = 0, len = 0;
+	bool quoted = false;
 	char *tmp_string;
 
 	/*
@@ -93,7 +103,7 @@ int parse_statement(int i, char *line, char **configuration)
 	if ((tmp_string = strchr(input, '\n')))
 		tmp_string[0] = 0;
 
-	if ((tmp_string = strchr(input, ' ')) || (tmp_string = strchr(input, '\t'))) {
+	if ((tmp_string = strpbrk(input, " \t"))) {
 		configuration[i] = xzalloc(tmp_string - input + strlen("--") + 1);
 		if (unlikely(!configuration[i]))
 			return -1;
@@ -121,6 +131,7 @@ int parse_statement(int i, char *line, char **configuration)
 		char *quote_start;
 		int quote_offset;
 
+		quoted = true;
 		/* Move by one to skip the leading quote. */
 		offset++;
 		quote_start = input + offset;
@@ -138,6 +149,12 @@ int parse_statement(int i, char *line, char **configuration)
 			configuration[i] = xstrdup("");
 			if (unlikely(!configuration[i])) {
 				xfree(configuration[i - 1]);
+				return -1;
+			}
+			if (!only_space_or_comment(input + offset + 1)) {
+				pr_err("Unsupported configuration file format. Please consult man page criu(8)\n");
+				xfree(configuration[i - 1]);
+				xfree(configuration[i]);
 				return -1;
 			}
 			offset = 0;
@@ -165,21 +182,11 @@ int parse_statement(int i, char *line, char **configuration)
 			configuration[i][quote_offset - offset] = 0;
 			/* We skipped one additional quote */
 			offset++;
-			/* Check for excessive parameters on the original line. */
-			tmp_string++;
-			if (tmp_string != 0 && strchr(tmp_string, ' ')) {
-				int j;
-				len = strlen(tmp_string);
-				for (j = 0; j < len - 1; j++) {
-					if (tmp_string[j] == '#')
-						break;
-					if (!isspace(tmp_string[j])) {
-						pr_err("Unsupported configuration file format. Please consult man page criu(8)\n");
-						xfree(configuration[i - 1]);
-						xfree(configuration[i]);
-						return -1;
-					}
-				}
+			if (!only_space_or_comment(tmp_string + 1)) {
+				pr_err("Unsupported configuration file format. Please consult man page criu(8)\n");
+				xfree(configuration[i - 1]);
+				xfree(configuration[i]);
+				return -1;
 			}
 			break;
 		}
@@ -230,6 +237,14 @@ int parse_statement(int i, char *line, char **configuration)
 	}
 
 out:
+	/*
+	 * A quoted value is complete at this point: anything after the
+	 * closing quote has already been checked above, and '#' or spaces
+	 * inside the quotes are part of the value.
+	 */
+	if (quoted)
+		return i + 1;
+
 	/* Remove potential comments at the end */
 	if ((tmp_string = strstr(configuration[i], "#")) || (tmp_string = strstr(configuration[i], " #")))
 		tmp_string[0] = 0;
@@ -844,8 +859,7 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 			opts.ext_unix_sk = true;
 			break;
 		case 't':
-			opts.tree_id = atoi(optarg);
-			if (opts.tree_id <= 0)
+			if (xatoi(optarg, &opts.tree_id) || opts.tree_id <= 0)
 				goto bad_arg;
 			break;
 		case 'r':
@@ -875,8 +889,8 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 				if (optarg[0] == 'v')
 					/* handle -vvvvv */
 					opts.log_level += strlen(optarg) + 1;
-				else
-					opts.log_level = atoi(optarg);
+				else if (xatoi(optarg, &opts.log_level))
+					goto bad_arg;
 			} else
 				opts.log_level++;
 			break;
@@ -932,7 +946,8 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 		case 1043: {
 			int fd;
 
-			fd = atoi(optarg);
+			if (xatoi(optarg, &fd) || fd < 0)
+				goto bad_arg;
 			pr_info("Closing fd %d\n", fd);
 			close(fd);
 			break;
@@ -962,11 +977,14 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 		case 1051:
 			SET_CHAR_OPTS(addr, optarg);
 			break;
-		case 1052:
-			opts.port = atoi(optarg);
-			if (!opts.port)
+		case 1052: {
+			int port;
+
+			if (xatoi(optarg, &port) || port <= 0 || port > USHRT_MAX)
 				goto bad_arg;
+			opts.port = port;
 			break;
+		}
 		case 'j':
 			opts.shell_job = true;
 			break;
@@ -1051,9 +1069,14 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 			SET_CHAR_OPTS(lsm_profile, optarg);
 			opts.lsm_supplied = true;
 			break;
-		case 1072:
-			opts.timeout = atoi(optarg);
+		case 1072: {
+			int timeout;
+
+			if (xatoi(optarg, &timeout) || timeout < 0)
+				goto bad_arg;
+			opts.timeout = timeout;
 			break;
+		}
 		case 1076:
 			opts.lazy_pages = true;
 			break;
@@ -1105,17 +1128,16 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 				return 1;
 			break;
 		case 1088:
-			if (sscanf(optarg, "%d", &opts.status_fd) != 1) {
-				pr_err("Unable to parse a value of --status-fd\n");
-				return 1;
-			}
+			if (xatoi(optarg, &opts.status_fd) || opts.status_fd < 0)
+				goto bad_arg;
 			break;
 		case 1089:
 			break;
 		case 1090:
 			break;
 		case 1091:
-			opts.ps_socket = atoi(optarg);
+			if (xatoi(optarg, &opts.ps_socket) || opts.ps_socket < 0)
+				goto bad_arg;
 			break;
 		case 1092:
 			SET_CHAR_OPTS(tls_cacert, optarg);

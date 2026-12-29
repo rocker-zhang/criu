@@ -84,6 +84,7 @@
 #include "dump.h"
 #include "eventpoll.h"
 #include "memfd.h"
+#include "extmem.h"
 #include "timens.h"
 #include "img-streamer.h"
 #include "pidfd-store.h"
@@ -104,9 +105,6 @@ int __attribute__((weak)) arch_set_thread_regs(struct pstree_item *item, bool wi
 {
 	return 0;
 }
-
-#define PERSONALITY_LENGTH 9
-static char loc_buf[PERSONALITY_LENGTH];
 
 void free_mappings(struct vm_area_list *vma_area_list)
 {
@@ -431,6 +429,13 @@ static int dump_pid_misc(pid_t pid, TaskCoreEntry *tc)
 	else
 		tc->has_oom_score_adj = true;
 
+	if (kdat.has_coredump_filter) {
+		ret = parse_pid_coredump_filter(pid, &tc->coredump_filter);
+		if (ret < 0)
+			return ret;
+		tc->has_coredump_filter = true;
+	}
+
 	return 0;
 }
 
@@ -514,7 +519,7 @@ static int dump_task_mm(pid_t pid, const struct proc_pid_stat *stat, const struc
 {
 	MmEntry mme = MM_ENTRY__INIT;
 	struct vma_area *vma_area;
-	int ret = -1, i = 0;
+	int ret, i = 0;
 
 	pr_info("\n");
 	pr_info("Dumping mm (pid: %d)\n", pid);
@@ -570,6 +575,7 @@ static int dump_task_mm(pid_t pid, const struct proc_pid_stat *stat, const struc
 	mme.thp_disabled = misc->thp_disabled;
 	mme.has_thp_disabled = true;
 
+	ret = -1;
 	mme.n_mm_saved_auxv = AT_VECTOR_SIZE;
 	mme.mm_saved_auxv = xmalloc(pb_repeated_size(&mme, mm_saved_auxv));
 	if (!mme.mm_saved_auxv)
@@ -582,9 +588,9 @@ static int dump_task_mm(pid_t pid, const struct proc_pid_stat *stat, const struc
 		goto err;
 
 	ret = pb_write_one(img_from_set(imgset, CR_FD_MM), &mme, PB_MM);
+err:
 	xfree(mme.mm_saved_auxv);
 	free_aios(&mme);
-err:
 	xfree(mme.vmas);
 	return ret;
 }
@@ -626,27 +632,6 @@ static int get_task_futex_robust_list(pid_t pid, ThreadCoreEntry *info)
 err:
 	pr_err("Failed obtaining futex robust list on %d\n", pid);
 	return -1;
-}
-
-static int get_task_personality(pid_t pid, u32 *personality)
-{
-	int fd, ret = -1;
-
-	pr_info("Obtaining personality ... \n");
-
-	fd = open_proc(pid, "personality");
-	if (fd < 0)
-		goto err;
-
-	ret = read(fd, loc_buf, sizeof(loc_buf) - 1);
-	close(fd);
-
-	if (ret >= 0) {
-		loc_buf[ret] = '\0';
-		*personality = atoi(loc_buf);
-	}
-err:
-	return ret;
 }
 
 static DECLARE_KCMP_TREE(vm_tree, KCMP_VM);
@@ -759,6 +744,9 @@ int dump_thread_core(int pid, CoreEntry *core, const struct parasite_dump_thread
 		}
 		tc->has_timerslack_ns = true;
 		tc->timerslack_ns = ti->timerslack_ns;
+		tc->personality = ti->personality;
+		tc->has_personality = true;
+		pr_info("%d has personality 0x%x\n", pid, ti->personality);
 		tc->comm = xstrdup(ti->comm);
 		if (tc->comm == NULL)
 			return -1;
@@ -804,14 +792,18 @@ static int dump_task_core_all(struct parasite_ctl *ctl, struct pstree_item *item
 		core->tc->has_membarrier_registration_mask = true;
 	}
 
-	ret = get_task_personality(pid, &core->tc->personality);
-	if (ret < 0)
-		goto err;
+	/* Deprecated; personality is dumped per-thread in dump_thread_core */
+	core->tc->personality = 0;
 
 	__strlcpy((char *)core->tc->comm, stat->comm, TASK_COMM_LEN);
 	core->tc->flags = stat->flags;
 	core->tc->task_state = item->pid->state;
 	core->tc->exit_code = 0;
+
+	if (dmpi(item)->fdsize) {
+		core->tc->has_fdsize = true;
+		core->tc->fdsize = dmpi(item)->fdsize;
+	}
 
 	core->thread_core->creds->lsm_profile = dmpi(item)->thread_lsms[0]->profile;
 	core->thread_core->creds->lsm_sockcreate = dmpi(item)->thread_lsms[0]->sockcreate;
@@ -1263,6 +1255,8 @@ static int dump_zombies(void)
 			} else if (fill_zombies_pids(item->parent))
 				goto err;
 		}
+		/* A zombie never goes through dump_one_task(), which sets this for live tasks. */
+		item->threads[0].ns[0].virt = vpid(item);
 
 		pr_info("Obtaining zombie stat ... \n");
 		if (parse_pid_stat(vpid(item), &pps_buf) < 0)
@@ -1924,6 +1918,18 @@ static int cr_dump_finish(int ret)
 
 	cgp_fini();
 
+	/*
+	 * Complete the provider's image output before the post-dump
+	 * script runs, so that the script sees a finished checkpoint.
+	 */
+	if (ret) {
+		if (extmem_abort())
+			pr_err("Failed to abort external memory provider session\n");
+	} else if (extmem_commit()) {
+		pr_err("Failed to commit external memory provider session\n");
+		ret = -1;
+	}
+
 	if (!ret) {
 		/*
 		 * It might be a migration case, where we're asked
@@ -2058,6 +2064,10 @@ int cr_dump_tasks(pid_t pid)
 	if (!root_item)
 		goto err;
 	root_item->pid->real = pid;
+
+	ret = extmem_init();
+	if (ret < 0 && ret != -ENOTSUP)
+		goto err;
 
 	ret = run_scripts(ACT_PRE_DUMP);
 	if (ret != 0) {
@@ -2226,6 +2236,7 @@ int cr_dump_tasks(pid_t pid)
 
 	exit_code = write_img_inventory(&he, parent_ie);
 err:
+	free_inventory(&he);
 	if (parent_ie)
 		inventory_entry__free_unpacked(parent_ie, NULL);
 

@@ -5,6 +5,7 @@
 #include <sys/types.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <string.h>
 #include <ctype.h>
@@ -748,6 +749,7 @@ err_bogus_mapfile:
 	goto err;
 }
 
+/* Returns 1 if the vma is skipped (not added to the list), 0 if added, -1 on error. */
 static int vma_list_add(struct vma_area *vma_area, struct vm_area_list *vma_area_list, unsigned long *prev_end,
 			struct vma_file_info *vfi, struct vma_file_info *prev_vfi)
 {
@@ -764,7 +766,7 @@ static int vma_list_add(struct vma_area *vma_area, struct vm_area_list *vma_area
 	} else if (vma_area->e->status & VMA_AREA_UPROBES) {
 		pr_debug("Skipping uprobes vma %016" PRIx64 "-%016" PRIx64 "\n", vma_area->e->start,
 		         vma_area->e->end);
-		return 0;
+		return 1;
 	} else if (vma_area->e->status & VMA_UNSUPP) {
 		pr_err("Unsupported mapping found %016" PRIx64 "-%016" PRIx64 "\n", vma_area->e->start,
 		       vma_area->e->end);
@@ -871,9 +873,15 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 			prev_vma_area->e->end = vma_area->e->end;
 			xfree(vma_area);
 			vma_area = NULL;
-		} else {
-			if (vma_area && vma_list_add(vma_area, vma_area_list, &prev_end, &vfi, &prev_vfi))
+		} else if (vma_area) {
+			int rc = vma_list_add(vma_area, vma_area_list, &prev_end, &vfi, &prev_vfi);
+
+			if (rc < 0)
 				goto err;
+			if (rc > 0) {
+				xfree(vma_area);
+				vma_area = NULL;
+			}
 			prev_vma_area = vma_area;
 		}
 
@@ -1072,6 +1080,37 @@ out:
 	return 0;
 }
 
+int parse_pid_coredump_filter(pid_t pid, unsigned int *filter)
+{
+	char str[16], *end;
+	unsigned long value;
+	ssize_t num;
+	int fd;
+
+	fd = open_proc(pid, "coredump_filter");
+	if (fd < 0)
+		return -1;
+
+	num = read(fd, str, sizeof(str) - 1);
+	if (num < 0) {
+		pr_perror("Unable to read /proc/%d/coredump_filter", pid);
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	str[num] = '\0';
+
+	errno = 0;
+	value = strtoul(str, &end, 16);
+	if (errno == ERANGE || value > UINT_MAX || end == str || (*end != '\n' && *end != '\0')) {
+		pr_err("Unable to parse /proc/%d/coredump_filter: %s\n", pid, str);
+		return -1;
+	}
+	*filter = value;
+
+	return 0;
+}
+
 static int ids_parse(char *str, unsigned int *arr)
 {
 	char *end;
@@ -1118,11 +1157,12 @@ int parse_pid_status(pid_t pid, struct seize_task_status *ss, void *data)
 	cr->s.shdpnd = 0;
 	cr->s.sigblk = 0;
 	cr->s.seccomp_mode = SECCOMP_MODE_DISABLED;
+	cr->fdsize = 0;
 
 	if (bfdopenr(&f))
 		return -1;
 
-	while (done < 14) {
+	while (done < 15) {
 		str = breadline(&f);
 		if (str == NULL)
 			break;
@@ -1169,6 +1209,16 @@ int parse_pid_status(pid_t pid, struct seize_task_status *ss, void *data)
 		if (!strncmp(str, "Gid:", 4)) {
 			if (ids_parse(str + 5, cr->gids))
 				goto err_parse;
+
+			done++;
+			continue;
+		}
+
+		if (!strncmp(str, "FDSize:", 7)) {
+			if (sscanf(str + 7, "%u", &cr->fdsize) != 1) {
+				pr_err("Unable to parse: %s\n", str);
+				goto err_parse;
+			}
 
 			done++;
 			continue;
@@ -1256,7 +1306,7 @@ int parse_pid_status(pid_t pid, struct seize_task_status *ss, void *data)
 	}
 
 	/* seccomp and nspids are optional */
-	expected_done = (parsed_seccomp ? 13 : 12);
+	expected_done = (parsed_seccomp ? 14 : 13);
 	if (kdat.has_nspid)
 		expected_done++;
 	if (done == expected_done)
@@ -1835,6 +1885,19 @@ static void parse_fhandle_encoded(char *tok, FhEntry *fh)
 	}
 }
 
+/* The kernel may omit the handle of a mark, see check_open_handle() */
+static void parse_mark_fhandle(char *tok, bool present, FhEntry *fh)
+{
+	if (present && !fault_injected(FI_FDINFO_NO_FHANDLE)) {
+		parse_fhandle_encoded(tok, fh);
+		return;
+	}
+
+	fh->bytes = 0;
+	fh->type = 0;
+	memzero(fh->handle, pb_repeated_size(fh, handle));
+}
+
 static int parse_timerfd(struct bfd *f, char *str, TimerfdEntry *tfy)
 {
 	/*
@@ -2158,12 +2221,12 @@ static int parse_fdinfo_pid_s(int pid, int fd, int type, void *arg)
 				     "fhandle-bytes:%x fhandle-type:%x f_handle: %n",
 				     &me->ie->i_ino, &me->s_dev, &me->mflags, &me->mask, &me->ignored_mask,
 				     &me->ie->f_handle->bytes, &me->ie->f_handle->type, &hoff);
-			if (ret != 7 || hoff == 0) {
+			if ((ret != 7 || hoff == 0) && ret != 5) {
 				xfree(ob);
 				goto parse_err;
 			}
 
-			parse_fhandle_encoded(str + hoff, me->ie->f_handle);
+			parse_mark_fhandle(str + hoff, ret == 7, me->ie->f_handle);
 			me->type = MARK_TYPE__INODE;
 
 			i = fe->n_mark++;
@@ -2217,7 +2280,7 @@ static int parse_fdinfo_pid_s(int pid, int fd, int type, void *arg)
 			void *buf, *ob;
 			InotifyFileEntry *ie = arg;
 			InotifyWdEntry *ify;
-			int hoff, i;
+			int hoff = 0, i;
 
 			if (type != FD_TYPES__INOTIFY)
 				goto parse_err;
@@ -2241,12 +2304,12 @@ static int parse_fdinfo_pid_s(int pid, int fd, int type, void *arg)
 				     "f_handle: %n",
 				     &ify->wd, &ify->i_ino, &ify->s_dev, &ify->mask, &ify->ignored_mask,
 				     &ify->f_handle->bytes, &ify->f_handle->type, &hoff);
-			if (ret != 7) {
+			if (ret != 7 && ret != 5) {
 				xfree(ob);
 				goto parse_err;
 			}
 
-			parse_fhandle_encoded(str + hoff, ify->f_handle);
+			parse_mark_fhandle(str + hoff, ret == 7, ify->f_handle);
 
 			i = ie->n_wd++;
 			if (xrealloc_safe(&ie->wd, ie->n_wd * sizeof(InotifyWdEntry *))) {

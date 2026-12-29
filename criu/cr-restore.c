@@ -84,6 +84,7 @@
 #include "sk-queue.h"
 #include "sigframe.h"
 #include "fdstore.h"
+#include "extmem.h"
 #include "string.h"
 #include "memfd.h"
 #include "timens.h"
@@ -610,6 +611,32 @@ static int prepare_oom_score_adj(int value)
 	return ret;
 }
 
+static int prepare_coredump_filter(unsigned int value)
+{
+	char buf[16];
+	int fd, len, exit_code = -1;
+
+	len = snprintf(buf, sizeof(buf), "%#x", value);
+	if (len >= sizeof(buf)) {
+		pr_err("coredump_filter value %#x is too long\n", value);
+		return -1;
+	}
+
+	fd = __open_proc(PROC_SELF, ENOENT, O_WRONLY, "coredump_filter");
+	if (fd < 0)
+		return -1;
+
+	if (write(fd, buf, len) != len) {
+		pr_perror("Write %s to /proc/self/coredump_filter failed", buf);
+		goto err;
+	}
+
+	exit_code = 0;
+err:
+	close(fd);
+	return exit_code;
+}
+
 static int prepare_proc_misc(pid_t pid, TaskCoreEntry *tc, struct task_restore_args *args)
 {
 	int ret;
@@ -632,6 +659,10 @@ static int prepare_proc_misc(pid_t pid, TaskCoreEntry *tc, struct task_restore_a
 	/* oom_score_adj is not critical: only log errors */
 	if (tc->has_oom_score_adj && tc->oom_score_adj != 0)
 		prepare_oom_score_adj(tc->oom_score_adj);
+
+	/* coredump_filter is not critical: only warn on errors */
+	if (tc->has_coredump_filter && prepare_coredump_filter(tc->coredump_filter))
+		pr_warn("Unable to restore coredump_filter of task %d, continuing\n", pid);
 
 	return 0;
 }
@@ -1127,6 +1158,9 @@ static inline int fork_with_pid(struct pstree_item *item)
 		if (ca.core->tc->has_stop_signo)
 			item->pid->stop_signo = ca.core->tc->stop_signo;
 
+		if (ca.core->tc->has_fdsize)
+			rsti(item)->fdsize = ca.core->tc->fdsize;
+
 		if (item->pid->state != TASK_DEAD && !task_alive(item)) {
 			pr_err("Unknown task state %d\n", item->pid->state);
 			return -1;
@@ -1167,8 +1201,7 @@ static inline int fork_with_pid(struct pstree_item *item)
 			return -1;
 		}
 
-		fd = inherit_fd_lookup_id(pid_ns->ext_key);
-		if (fd < 0) {
+		if (!inherit_fd_lookup_id(pid_ns->ext_key, &fd) || fd < 0) {
 			pr_err("Unable to find an external pidns: %s\n", pid_ns->ext_key);
 			return -1;
 		}
@@ -1528,6 +1561,11 @@ static int __restore_task_with_children(void *_arg)
 	int ret;
 
 	current = ca->item;
+	/*
+	 * Restored tasks either switch to the restorer or exit()
+	 * (zombies, helpers, errors), possibly with no usable /proc.
+	 */
+	lsan_skip_leak_check();
 
 	if (current != root_item) {
 		char buf[12];
@@ -1651,6 +1689,10 @@ static int __restore_task_with_children(void *_arg)
 
 	if (setup_newborn_fds(current))
 		goto err;
+
+	/* CLONE_FILES tasks share the table of their parent, which owns it. */
+	if (task_alive(current) && !(rsti(current)->clone_flags & CLONE_FILES))
+		restore_fdsize(current);
 
 	if (restore_task_mnt_ns(current))
 		goto err;
@@ -2062,7 +2104,9 @@ static void reap_zombies(void)
 static int restore_root_task(struct pstree_item *init)
 {
 	int ret, fd, mnt_ns_fd = -1;
+	int orig_pid_ns_fd = -1;
 	int root_seized = 0;
+	struct ns_id *pid_ns = NULL;
 	struct pstree_item *item;
 	pid_t *pids = NULL;
 
@@ -2095,6 +2139,9 @@ static int restore_root_task(struct pstree_item *init)
 	if (prepare_namespace_before_tasks())
 		return -1;
 
+	if (init->ids)
+		pid_ns = lookup_ns_by_id(init->ids->pid_ns_id, &pid_ns_desc);
+
 	if (vpid(init) == INIT_PID) {
 		if (!(root_ns_mask & CLONE_NEWPID)) {
 			pr_err("This process tree can only be restored "
@@ -2104,22 +2151,38 @@ static int restore_root_task(struct pstree_item *init)
 			return -1;
 		}
 	} else if (root_ns_mask & CLONE_NEWPID) {
-		struct ns_id *ns;
 		/*
 		 * Restoring into an existing PID namespace. This disables
 		 * the check to require a PID 1 when restoring a process
 		 * which used to be in a PID namespace.
 		 */
-		ns = lookup_ns_by_id(init->ids->pid_ns_id, &pid_ns_desc);
-		if (!ns || !ns->ext_key) {
+		if (!pid_ns || !pid_ns->ext_key) {
 			pr_err("Can't restore pid namespace without the process init\n");
 			return -1;
 		}
 	}
 
+	if (pid_ns && pid_ns->ext_key) {
+		orig_pid_ns_fd = open_proc(PROC_SELF, "ns/pid");
+		if (orig_pid_ns_fd < 0)
+			goto out;
+	}
+
 	__restore_switch_stage_nw(CR_STATE_ROOT_TASK);
 
 	ret = fork_with_pid(init);
+	if (orig_pid_ns_fd >= 0) {
+		/*
+		 * The root inherits its external PID namespace. Restore the
+		 * coordinating CRIU process's namespace for later helpers and
+		 * plugin threads.
+		 */
+		if (restore_ns(orig_pid_ns_fd, &pid_ns_desc)) {
+			if (ret < 0)
+				goto out;
+			goto out_kill;
+		}
+	}
 	if (ret < 0)
 		goto out;
 
@@ -2204,6 +2267,13 @@ skip_ns_bouncing:
 	ret = restore_wait_inprogress_tasks();
 	if (ret < 0)
 		goto out_kill;
+
+	/* ACT_PRE_RESUME runs after sealing, so verify provider readiness here. */
+	ret = extmem_wait_ready();
+	if (ret < 0 && ret != -ENOTSUP) {
+		pr_err("External memory provider is not ready\n");
+		goto out_kill;
+	}
 
 	ret = apply_memfd_seals();
 	if (ret < 0)
@@ -2359,6 +2429,14 @@ skip_ns_bouncing:
 	/* This has the effect of dismissing the image streamer */
 	close_image_dir();
 
+	/*
+	 * The tasks are running, so a COMMIT failure can't roll back the
+	 * restore. Send it before reap_zombies(), which waits for the whole
+	 * tree to exit when CRIU doesn't detach from it.
+	 */
+	if (extmem_commit())
+		pr_err("Failed to commit external memory provider session\n");
+
 	ret = run_scripts(ACT_POST_RESUME);
 	if (ret != 0)
 		pr_err("Post-resume script ret code %d\n", ret);
@@ -2437,6 +2515,7 @@ int prepare_task_entries(void)
 	task_entries->nr_threads = 0;
 	task_entries->nr_tasks = 0;
 	task_entries->nr_helpers = 0;
+	task_entries->asyncd_sk_id = -1;
 	futex_set(&task_entries->start, CR_STATE_FAIL);
 	mutex_init(&task_entries->userns_sync_lock);
 	mutex_init(&task_entries->cgroupd_sync_lock);
@@ -2463,6 +2542,8 @@ int prepare_dummy_task_state(struct pstree_item *pi)
 
 int cr_restore_tasks(void)
 {
+	bool plugin_initialized = false;
+	int extmem_ret;
 	int ret = -1;
 
 	if (init_service_fd())
@@ -2488,19 +2569,29 @@ int cr_restore_tasks(void)
 	if (tty_init_restore())
 		return -1;
 
+	/*
+	 * Initialize the provider before reading restore images. It takes its
+	 * inherited FD, so this goes before inherit_fd_move_to_fdstore().
+	 */
+	extmem_ret = extmem_init();
+	if (extmem_ret < 0 && extmem_ret != -ENOTSUP) {
+		ret = extmem_ret;
+		goto err;
+	}
+
 	if (opts.cpu_cap & CPU_CAP_IMAGE) {
 		if (cpu_validate_cpuinfo())
-			return -1;
+			goto err;
 	}
 
 	if (prepare_task_entries() < 0)
-		return -1;
+		goto err;
 
 	if (prepare_pstree() < 0)
-		return -1;
+		goto err;
 
 	if (fdstore_init())
-		return -1;
+		goto err;
 
 	/*
 	 * For the AMDGPU plugin, its parallel restore feature needs to use fdstore to store
@@ -2509,7 +2600,8 @@ int cr_restore_tasks(void)
 	 * must be initialized after fdstore_init.
 	 */
 	if (cr_plugin_init(CR_PLUGIN_STAGE__RESTORE))
-		return -1;
+		goto err;
+	plugin_initialized = true;
 
 	if (inherit_fd_move_to_fdstore())
 		goto err;
@@ -2530,14 +2622,22 @@ int cr_restore_tasks(void)
 clean_cgroup:
 	fini_cgroup();
 err:
-	cr_plugin_fini(CR_PLUGIN_STAGE__RESTORE, ret);
+	if (plugin_initialized)
+		cr_plugin_fini(CR_PLUGIN_STAGE__RESTORE, ret);
+	/* On success, restore_root_task() has already sent COMMIT. */
+	if (ret && extmem_is_active() && extmem_abort())
+		pr_err("Failed to abort external memory provider session\n");
 	return ret;
 }
 
-static long restorer_get_vma_hint(struct list_head *tgt_vma_list, struct list_head *self_vma_list, long min_addr, long vma_len)
+static unsigned long restorer_get_vma_hint(struct list_head *tgt_vma_list, struct list_head *self_vma_list,
+					   unsigned long min_addr, unsigned long vma_len,
+					   unsigned long reserved_start, unsigned long reserved_len)
 {
+	unsigned long reserved_end = reserved_start + reserved_len;
 	struct vma_area *t_vma, *s_vma;
-	long prev_vma_end = min_addr;
+	unsigned long prev_vma_end = min_addr;
+	unsigned long vma_end;
 	struct vma_area end_vma;
 	VmaEntry end_e;
 
@@ -2550,7 +2650,11 @@ static long restorer_get_vma_hint(struct list_head *tgt_vma_list, struct list_he
 	t_vma = list_first_entry(tgt_vma_list, struct vma_area, list);
 
 	while (1) {
-		if (prev_vma_end + vma_len > s_vma->e->start) {
+		if (vma_len > kdat.task_size || prev_vma_end > kdat.task_size - vma_len)
+			break;
+		vma_end = prev_vma_end + vma_len;
+
+		if (vma_end > s_vma->e->start) {
 			if (s_vma == &end_vma)
 				break;
 
@@ -2570,7 +2674,7 @@ static long restorer_get_vma_hint(struct list_head *tgt_vma_list, struct list_he
 			continue;
 		}
 
-		if (prev_vma_end + vma_len > t_vma->e->start) {
+		if (vma_end > t_vma->e->start) {
 			if (t_vma == &end_vma)
 				break;
 
@@ -2591,10 +2695,24 @@ static long restorer_get_vma_hint(struct list_head *tgt_vma_list, struct list_he
 			continue;
 		}
 
+		/*
+		 * The premapped area is not fully covered by self_vma_list.
+		 * On kernels that hide the stack guard gap, unmap_guard_pages()
+		 * leaves a one-page hole in front of each premapped grow-down
+		 * VMA. If that VMA is the first one, the hole is the first page
+		 * of the area and adjoins the free space below it, so the
+		 * restorer bootstrap could end in it. Keep the bootstrap out
+		 * of the whole area.
+		 */
+		if (reserved_len && prev_vma_end < reserved_end && vma_end > reserved_start) {
+			prev_vma_end = reserved_end;
+			continue;
+		}
+
 		return prev_vma_end;
 	}
 
-	return -1;
+	return (unsigned long)-1;
 }
 
 static int prepare_mm(pid_t pid, struct task_restore_args *args)
@@ -3272,7 +3390,7 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 
 	struct vm_area_list self_vmas;
 	struct vm_area_list *vmas = &rsti(current)->vmas;
-	int i, siginfo_n;
+	int i, siginfo_n, nr_has_personality = 0;
 
 	unsigned long creds_pos = 0;
 	unsigned long creds_pos_next;
@@ -3351,7 +3469,9 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 
 	mem = (void *)restorer_get_vma_hint(&vmas->h, &self_vmas.h,
 					    shstk_min_mmap_addr(&task_args->shstk, kdat.mmap_min_addr),
-					    task_args->bootstrap_len);
+					    task_args->bootstrap_len,
+					    (unsigned long)rsti(current)->premmapped_addr,
+					    rsti(current)->premmapped_len);
 	if (mem == (void *)-1) {
 		pr_err("No suitable area for task_restore bootstrap (%ldK)\n", task_args->bootstrap_len);
 		goto err;
@@ -3435,6 +3555,7 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 
 	task_args->premmapped_addr = (unsigned long)rsti(current)->premmapped_addr;
 	task_args->premmapped_len = rsti(current)->premmapped_len;
+	task_args->thp_pmd_size = kdat.thp_pmd_size;
 
 	task_args->task_size = kdat.task_size;
 #ifdef ARCH_HAS_LONG_PAGES
@@ -3570,6 +3691,12 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 			thread_args[i].timerslack_ns = tcore->thread_core->timerslack_ns;
 		}
 
+		if (tcore->thread_core->has_personality) {
+			thread_args[i].has_personality = true;
+			thread_args[i].personality = tcore->thread_core->personality;
+			nr_has_personality++;
+		}
+
 		ret = prep_sched_info(&thread_args[i].sp, tcore->thread_core);
 		if (ret)
 			goto err;
@@ -3594,6 +3721,14 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 		thread_args[i].comm[TASK_COMM_LEN - 1] = 0;
 
 		pr_info("Thread %4d stack %8p rt_sigframe %8p\n", i, mz[i].stack, mz[i].rt_sigframe);
+	}
+
+	if (nr_has_personality == 0) {
+		pr_info("No per-thread personality in image, skipping personality restore (legacy image)\n");
+	} else if (nr_has_personality < current->nr_threads) {
+		pr_err("Inconsistent personality across threads in core images (%d/%d)\n",
+		       nr_has_personality, current->nr_threads);
+		goto err;
 	}
 
 	/*
@@ -3652,6 +3787,7 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 	close_image_dir();
 	close_proc();
 	close_service_fd(TRANSPORT_FD_OFF);
+	close_service_fd(EXTMEM_PROVIDER_FD_OFF);
 	close_service_fd(CR_PROC_FD_OFF);
 	close_service_fd(ROOT_FD_OFF);
 	close_service_fd(USERNSD_SK);

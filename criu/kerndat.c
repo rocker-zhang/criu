@@ -649,6 +649,18 @@ static int kerndat_loginuid(void)
 	return 0;
 }
 
+static void kerndat_has_coredump_filter(void)
+{
+	if (access("/proc/self/coredump_filter", R_OK)) {
+		/* No such file: CONFIG_ELF_CORE disabled */
+		if (errno != ENOENT)
+			pr_pwarn("Unable to access /proc/self/coredump_filter");
+		return;
+	}
+
+	kdat.has_coredump_filter = true;
+}
+
 static int kerndat_iptables_has_xtlocks(void)
 {
 	int fd;
@@ -1438,12 +1450,41 @@ out_unmap:
 	return ret;
 }
 
+/*
+ * Restore places premapped VMAs that want huge pages at a PMD-compatible
+ * offset, so it needs the size of a PMD-mapped huge page. Leave it at 0 when
+ * the kernel has no THP or sysfs cannot tell. Restore then skips the alignment.
+ */
+static void kerndat_thp_pmd_size(void)
+{
+	unsigned long size = 0;
+	FILE *f;
+	int ret;
+
+	kdat.thp_pmd_size = 0;
+
+	f = fopen("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", "r");
+	if (!f) {
+		pr_info("Can't open hpage_pmd_size: %s\n", strerror(errno));
+		return;
+	}
+
+	ret = fscanf(f, "%lu", &size);
+	fclose(f);
+	if (ret != 1 || size < PAGE_SIZE || (size & (size - 1))) {
+		pr_warn("Unexpected hpage_pmd_size %lu, premapped VMAs won't be THP-aligned\n", size);
+		return;
+	}
+
+	kdat.thp_pmd_size = size;
+}
+
 static int kerndat_tun_netns(void)
 {
 	return check_tun_netns_cr(&kdat.tun_ns);
 }
 
-static bool kerndat_has_clone3_set_tid(void)
+static int kerndat_has_clone3_set_tid(void)
 {
 	pid_t pid;
 	struct _clone_args args = {};
@@ -1499,65 +1540,20 @@ static void kerndat_has_pidfd_open(void)
 
 static int kerndat_has_pidfd_getfd(void)
 {
-	int ret;
-	int fds[2];
-	int val_a, val_b;
-	int pidfd, stolen_fd;
+	kdat.has_pidfd_getfd = false;
 
-	ret = 0;
-
-	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, fds)) {
-		pr_perror("Can't open unix socket pair");
-		ret = -1;
-		goto out;
+	if (syscall(SYS_pidfd_getfd, -1, -1, 0) != -1) {
+		pr_err("pidfd_getfd succeeded unexpectedly\n");
+		return -1;
 	}
 
-	val_a = 1984;
-	if (write(fds[0], &val_a, sizeof(val_a)) != sizeof(val_a)) {
-		pr_perror("Can't write to socket");
-		ret = -1;
-		goto close_pair;
-	}
-
-	pidfd = syscall(SYS_pidfd_open, getpid(), 0);
-	if (pidfd == -1) {
-		pr_warn("Can't get pidfd\n");
-		/*
-		 * If pidfd_open is not supported then pidfd_getfd
-		 * will not be supported as well.
-		 */
-		kdat.has_pidfd_getfd = false;
-		goto close_pair;
-	}
-
-	stolen_fd = syscall(SYS_pidfd_getfd, pidfd, fds[1], 0);
-	if (stolen_fd == -1) {
-		kdat.has_pidfd_getfd = false;
-		goto close_all;
-	}
-
-	if (read(fds[1], &val_b, sizeof(val_b)) != sizeof(val_b)) {
-		pr_perror("Can't read from socket");
-		ret = -1;
-		goto close_all;
-	}
-
-	if (val_b == val_a) {
+	if (errno == EBADF) {
 		kdat.has_pidfd_getfd = true;
-	} else {
-		/* If val_b != val_a, something unexpected happened. */
-		pr_err("Unexpected value read from socket\n");
-		ret = -1;
+		return 0;
 	}
 
-close_all:
-	close_safe(&stolen_fd);
-	close_safe(&pidfd);
-close_pair:
-	close(fds[0]);
-	close(fds[1]);
-out:
-	return ret;
+	pr_debug("pidfd_getfd isn't supported (errno %d)\n", errno);
+	return 0;
 }
 
 int kerndat_has_nspid(void)
@@ -2149,6 +2145,10 @@ int kerndat_init(void)
 		pr_err("kerndat_has_thp_disable failed when initializing kerndat.\n");
 		ret = -1;
 	}
+	if (!ret)
+		kerndat_thp_pmd_size();
+	if (!ret)
+		kerndat_has_coredump_filter();
 	/* Needs kdat.compat_cr filled before */
 	if (!ret && kerndat_vdso_fill_symtable()) {
 		pr_err("kerndat_vdso_fill_symtable failed when initializing kerndat.\n");

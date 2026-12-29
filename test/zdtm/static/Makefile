@@ -28,6 +28,7 @@ TST_NOFILE	:=				\
 		sse00				\
 		sse20				\
 		mprotect00			\
+		personality00			\
 		timers				\
 		timers01			\
 		timerfd				\
@@ -43,6 +44,7 @@ TST_NOFILE	:=				\
 		socket_udp-broadcast		\
 		socket_udp-corked		\
 		socket6_udp			\
+		socket6_udp_mcast		\
 		socket_udp_shutdown		\
 		socket_icmp			\
 		socket6_icmp			\
@@ -71,6 +73,7 @@ TST_NOFILE	:=				\
 		pidfd_child			\
 		pidfd_kill			\
 		fd_from_pidfd			\
+		fdsize				\
 		pipe00				\
 		pipe01				\
 		pipe02				\
@@ -97,6 +100,7 @@ TST_NOFILE	:=				\
 		sockets02-seqpacket		\
 		sockets_spair			\
 		sockets_spair_seqpacket		\
+		sockets_spair_lowpid		\
 		socket_queues			\
 		socket_queues_seqpacket		\
 		socket-raw			\
@@ -150,6 +154,8 @@ TST_NOFILE	:=				\
 		sock_opts02			\
 		sock_ip_opts00			\
 		sock_ip_opts01			\
+		sock_recvttl			\
+		sock_recvttl_zero		\
 		sock_tcp_opts00			\
 		sock_tcp_opts01			\
 		sock_uid				\
@@ -187,6 +193,7 @@ TST_NOFILE	:=				\
 		pty02				\
 		pty03				\
 		pty04				\
+		pty05				\
 		tty00				\
 		tty02				\
 		tty03				\
@@ -255,6 +262,7 @@ TST_NOFILE	:=				\
 		bridge				\
 		vfork00				\
 		oom_score_adj			\
+		coredump_filter			\
 		loginuid			\
 		cgroupns			\
 		cgroupns_ignore			\
@@ -280,6 +288,8 @@ TST_NOFILE	:=				\
 		netns_sub_sysctl	\
 		unlink_multiple_largefiles	\
 		thp_disable			\
+		thp_advice			\
+		thp_advice_cow			\
 		pid_file			\
 		selinux00			\
 		selinux01			\
@@ -305,6 +315,11 @@ TST_NOFILE	:=				\
 		sigtrap01			\
 		change_mnt_context		\
 		fd_offset			\
+		extmem_image_fallback		\
+		extmem_vma_fallback		\
+		extmem_cow_fallback		\
+		extmem_hugetlb			\
+		extmem_recheckpoint		\
 #		jobctl00			\
 
 PKG_CONFIG ?= pkg-config
@@ -382,6 +397,7 @@ TST_FILE	=				\
 		file_shared			\
 		file_append			\
 		cow01				\
+		cow03				\
 		fdt_shared			\
 		sockets00			\
 		sockets00-seqpacket		\
@@ -443,6 +459,7 @@ TST_DIR		=				\
 		inotify01			\
 		inotify02			\
 		inotify04			\
+		inotify_cgroup2			\
 		cgroup00			\
 		rmdir_open			\
 		cgroup01			\
@@ -457,6 +474,7 @@ TST_DIR		=				\
 		cgroup_yard			\
 		cgroup_newroot			\
 		cgroup_threads			\
+		cgroup_criu_set			\
 		unlink_fstat04			\
 		unlink_fstat041			\
 		mntns_remap			\
@@ -666,6 +684,7 @@ sigaltstack:		LDLIBS += -pthread
 seccomp_filter_tsync:	LDLIBS += -pthread
 seccomp_filter_threads:	LDLIBS += -pthread
 timerslack_ns:		LDLIBS += -pthread
+personality00:		LDLIBS += -pthread
 shm:			CFLAGS += -DNEW_IPC_NS
 msgque:			CFLAGS += -DNEW_IPC_NS
 sem:			CFLAGS += -DNEW_IPC_NS
@@ -690,6 +709,7 @@ socket-tcp-closed-last-ack:	CFLAGS += -D ZDTM_TCP_LAST_ACK
 socket-tcp-skip-in-flight:	CFLAGS += -D ZDTM_IPV4V6
 socket6_icmp:		CFLAGS += -DZDTM_IPV6
 sock_ip_opts01:		CFLAGS += -DZDTM_VAL_ZERO
+sock_recvttl_zero:	CFLAGS += -DZDTM_VAL_ZERO
 sock_tcp_opts01:	CFLAGS += -DZDTM_VAL_ZERO
 tun_ns:			CFLAGS += -DTUN_NS
 mnt_ext_manual:		CFLAGS += -D ZDTM_EXTMAP_MANUAL
@@ -708,6 +728,9 @@ mntns_root_bind02:	CFLAGS += -DROOT_BIND02
 maps02: get_smaps_bits.o
 mlock_setuid: get_smaps_bits.o
 thp_disable: get_smaps_bits.o
+thp_advice: get_smaps_bits.o
+thp_advice_cow: get_smaps_bits.o
+thp_advice_cow:		CFLAGS += -DTHP_COW
 reservation_mmaps: get_smaps_bits.o
 inotify01:		CFLAGS += -DINOTIFY01
 unlink_fstat01+:	CFLAGS += -DUNLINK_OVER
@@ -748,6 +771,7 @@ socket-tcp4v6-closing:	CFLAGS += -D ZDTM_IPV4V6
 memfd02-hugetlb:	CFLAGS += -D ZDTM_HUGETLB
 memfd05:		CFLAGS += -D ZDTM_MEMFD05
 memfd06:		LDLIBS += -pthread
+fdsize:			LDLIBS += -pthread
 
 sockets00-seqpacket:	CFLAGS += -D ZDTM_UNIX_SEQPACKET
 sockets01-seqpacket:	CFLAGS += -D ZDTM_UNIX_SEQPACKET
@@ -772,6 +796,7 @@ s390x_gs_threads:	LDFLAGS += -pthread
 thread_different_uid_gid:	LDLIBS += -pthread -lcap
 
 cgroup_threads:		LDFLAGS += -pthread
+cgroup_criu_set:	LDFLAGS += -pthread
 
 bpf_hash:		LDLIBS += -lbpf
 bpf_array:		LDLIBS += -lbpf

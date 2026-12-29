@@ -166,7 +166,7 @@ ssize_t tls_recv(void *buf, size_t len, int flags)
  */
 int tls_recv_data_to_fd(int fd, unsigned long len)
 {
-	gnutls_packet_t packet;
+	gnutls_packet_t packet = NULL;
 
 	while (len > 0) {
 		ssize_t ret, w;
@@ -190,9 +190,12 @@ int tls_recv_data_to_fd(int fd, unsigned long len)
 			}
 		}
 		len -= pdata.size;
+		gnutls_packet_deinit(packet);
+		packet = NULL;
 	}
 err:
-	gnutls_packet_deinit(packet);
+	if (packet)
+		gnutls_packet_deinit(packet);
 	return (len > 0);
 }
 
@@ -201,10 +204,10 @@ static inline void tls_handshake_verification_status_print(int ret, unsigned sta
 	gnutls_datum_t out;
 	int type = gnutls_certificate_type_get(session);
 
-	if (!gnutls_certificate_verification_status_print(status, type, &out, 0))
+	if (!gnutls_certificate_verification_status_print(status, type, &out, 0)) {
 		pr_err("%s\n", out.data);
-
-	gnutls_free(out.data);
+		gnutls_free(out.data);
+	}
 }
 
 static int tls_x509_verify_peer_cert(void)
@@ -280,6 +283,10 @@ static int tls_x509_setup_creds(void)
 	}
 
 	ret = gnutls_certificate_set_x509_trust_file(x509_cred, cacert, pem);
+	if (ret < 0 && opts.tls_cacert) {
+		tls_perror("Can't load CA certificates", ret);
+		return -1;
+	}
 	if (ret == 0) {
 		pr_info("No trusted CA certificates added (%s)\n", cacert);
 		if (opts.tls_cacert)
